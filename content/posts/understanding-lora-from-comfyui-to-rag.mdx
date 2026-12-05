@@ -21,7 +21,7 @@ summary: 在 ComfyUI 里用同一颗随机种子跑出三张宇航员柴犬对�
 
 这篇文章按我自己的实验和推演顺序，把这条从图像实操通向 AI Agent 工程架构的脉络完整记下来。
 
-![从三张柴犬图搞懂 LoRA 与大模型落地边界](/images/understanding-lora-from-comfyui-to-rag/cover.jpeg)
+![从三张柴犬图搞懂 LoRA 与大模型落地边界](https://hyxiao-blog-images.oss-cn-shenzhen.aliyuncs.com/posts/understanding-lora-from-comfyui-to-rag/cover.jpeg)
 
 ## 1. 为什么 6GB 的底模，162MB 就能改头换面？
 
@@ -64,7 +64,7 @@ $$W = W_0 + \alpha \cdot (B \times A)$$
 
 训练开始时，$A$ 用随机高斯分布初始化，$B$ 全部初始化为 `0`。因此在第 0 步时 $B \times A = 0$，整个网络的输出和原底模完全一致；之后只在一张消费级显卡上更新 $A$ 和 $B$，导出的 `.safetensors` 文件自然就只有几十到一百多 MB。
 
-![LoRA 低秩旁路原理：冻结底模，外挂轻量补丁](/images/understanding-lora-from-comfyui-to-rag/01-lora-bypass-principle.jpeg)
+![LoRA 低秩旁路原理：冻结底模，外挂轻量补丁](https://hyxiao-blog-images.oss-cn-shenzhen.aliyuncs.com/posts/understanding-lora-from-comfyui-to-rag/01-lora-bypass-principle.jpeg)
 
 这也直接解释了新手玩模型最常撞上的第一个报错：**不同架构的 LoRA 不能混插**。比如把视频模型或 SD 1.5（768 维）的 LoRA 往 SDXL（2048 维）底模上挂，小矩阵 $A, B$ 的长宽和底座对不上，矩阵乘法根本无法相乘。
 
@@ -87,13 +87,13 @@ $$W = W_0 + \alpha \cdot (B \times A)$$
 
 连线时，把 `加载LoRA` 节点串在 `Checkpoint加载器` 右侧的紫色 **`模型`** 线和黄色 **`CLIP`** 线上；红色的 **`VAE`** 线不经过 LoRA，直接跨过去连接 `VAE解码`（VAE 只管最后把潜空间张量解码成 RGB 图像，不参与语义和画风推理）：
 
-![ComfyUI 中串联加载 LoRA 节点的实操工作流](/images/understanding-lora-from-comfyui-to-rag/02-comfyui-lora-workflow.jpeg)
+![ComfyUI 中串联加载 LoRA 节点的实操工作流](https://hyxiao-blog-images.oss-cn-shenzhen.aliyuncs.com/posts/understanding-lora-from-comfyui-to-rag/02-comfyui-lora-workflow.jpeg)
 
 ### 2.2 三张实测图：归零、正常挂载与权重拉爆
 
 保持连线、提示词和 `seed = 42` 完全不动，只改 `加载LoRA` 上的强度系数 $\alpha$，依次跑出三张结果：
 
-![锁死种子 seed=42 下，强度 0.0、0.9 与 2.2 的三组柴犬实测对比](/images/understanding-lora-from-comfyui-to-rag/03-shiba-lora-comparison.jpeg)
+![锁死种子 seed=42 下，强度 0.0、0.9 与 2.2 的三组柴犬实测对比](https://hyxiao-blog-images.oss-cn-shenzhen.aliyuncs.com/posts/understanding-lora-from-comfyui-to-rag/03-shiba-lora-comparison.jpeg)
 
 把三张图放一起比对，公式里的每一项立刻有了具象画面：
 
@@ -128,7 +128,7 @@ $$W = W_0 + \alpha \cdot (B \times A)$$
 
 可以把生图流水线拆成**两个角色**加一个**引导放大器**来理解：
 
-![生图流水线分工：CLIP 翻译官、UNet 画师与 CFG 引导放大器](/images/understanding-lora-from-comfyui-to-rag/04-clip-unet-cfg-roles.jpeg)
+![生图流水线分工：CLIP 翻译官、UNet 画师与 CFG 引导放大器](https://hyxiao-blog-images.oss-cn-shenzhen.aliyuncs.com/posts/understanding-lora-from-comfyui-to-rag/04-clip-unet-cfg-roles.jpeg)
 
 1. **`CLIP` 是「翻译官」，`模型（UNet）` 是「画师」**
    - 画图主干网本身看不懂英文单词，全靠 **CLIP（文本编码器）** 先把正、反提示词翻译成高维“数学语义坐标”，画师再按坐标下笔。
@@ -191,7 +191,7 @@ $$W = W_0 + \alpha \cdot (B \times A)$$
 
 把三者的工程边界放在一张图里对比就很清楚了：
 
-![大模型能力扩展三选一：Prompt 前缀缓存、RAG 检索知识库与 LoRA 低秩微调](/images/understanding-lora-from-comfyui-to-rag/05-prompt-rag-lora-decision.jpeg)
+![大模型能力扩展三选一：Prompt 前缀缓存、RAG 检索知识库与 LoRA 低秩微调](https://hyxiao-blog-images.oss-cn-shenzhen.aliyuncs.com/posts/understanding-lora-from-comfyui-to-rag/05-prompt-rag-lora-decision.jpeg)
 
 | 手里的资产类型 | 对应方案 | 一句话理由 |
 | --- | --- | --- |
@@ -240,7 +240,7 @@ $$W = W_0 + \alpha \cdot (B \times A)$$
 
 因此成熟的生产架构往往采用**「大小模型混合路由 + 数据飞轮」**：
 
-![企业 Agent 混合推理架构与数据飞轮](/images/understanding-lora-from-comfyui-to-rag/06-enterprise-vllm-hybrid-flywheel.jpeg)
+![企业 Agent 混合推理架构与数据飞轮](https://hyxiao-blog-images.oss-cn-shenzhen.aliyuncs.com/posts/understanding-lora-from-comfyui-to-rag/06-enterprise-vllm-hybrid-flywheel.jpeg)
 
 1. **先用强模型跑通闭环**：早期直接接云端旗舰大模型（或内网 `32B+` 大模型）+ Prompt + RAG 抗住所有流量。
 2. **用后端埋点驱动数据飞轮**：Agent 多轮工具调用（`tool_calls`）的训练样本，人工标注员很难手写出来，真正的数据来源是 **Agent 工程师在业务侧建设的 Trace 埋点与评测管线**——筛选线上用户直接采纳、未触发重试的高质量轨迹，用旗舰大模型当裁判（LLM-as-a-Judge）自动打分清洗，导出成标准 `train.jsonl`。
@@ -250,7 +250,7 @@ $$W = W_0 + \alpha \cdot (B \times A)$$
 
 顺着 LoRA 查资料时，还经常看到 **PyTorch** 这个名字跟它一起出现（比如不少权重文件直接叫 `pytorch_lora_weights.safetensors`）。把整个 AI 软件栈按上下游摆成五层楼，各个工具的位置和边界就一目了然了：
 
-![AI 技术栈五层全景：找准 Agent 工程师主战场](/images/understanding-lora-from-comfyui-to-rag/07-ai-five-layer-stack.jpeg)
+![AI 技术栈五层全景：找准 Agent 工程师主战场](https://hyxiao-blog-images.oss-cn-shenzhen.aliyuncs.com/posts/understanding-lora-from-comfyui-to-rag/07-ai-five-layer-stack.jpeg)
 
 - **1 楼（硬件与驱动：`NVIDIA GPU + CUDA`）**：提供底层并行算力。
 - **2 楼（深度学习框架：`PyTorch`）**：相当于 AI 世界的“JDK 标准库”。普通 Python 在 CPU 上算不动几千万参数的矩阵，你在 ComfyUI 点运行的那 25 秒里，底层正是 PyTorch 把底模和 LoRA 搬进显存执行矩阵乘法；而在训练 LoRA 时，靠它的自动求导引擎（Autograd）一行 `loss.backward()` 自动算出十几万个参数各自的梯度方向。
