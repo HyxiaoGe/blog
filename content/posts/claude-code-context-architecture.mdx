@@ -33,7 +33,7 @@ summary: 深入 Anthropic Messages API 协议层与工程实现，全面拆解 C
 
 仓库可以放一万份图纸，但你书桌上的有效视线面积永远有限。如果你把三个月前的会议纪要、跑挂过五次的测试堆栈、十个根本用不上的 API 手册全摊在桌面上，哪怕桌面还没满，你找当前要改的那两行代码的效率也会断崖式下跌，还极易把旧图纸上的废弃接口当成最新规范。
 
-![为什么窗口没满也会变傻？](/images/claude-code-context-architecture/01-desk-context-rot.jpg)
+![为什么窗口没满也会变傻？](https://hyxiao-blog-images.oss-cn-shenzhen.aliyuncs.com/posts/claude-code-context-architecture/01-desk-context-rot.jpg)
 
 ### 1.2 Context Rot 的底层机理：注意力预算的几何摊薄
 
@@ -79,7 +79,7 @@ Anthropic 在其官方工程博客中给出了 Context Engineering 最凝练的�
 >
 > —— [Thariq Shihipar (Anthropic), Lessons from Building Claude Code: Prompt Caching Is Everything](https://www.anthropic.com/engineering/claude-code-best-practices)
 
-![多轮 Agent 为什么离不开缓存？](/images/claude-code-context-architecture/02-cache-snowball.jpg)
+![多轮 Agent 为什么离不开缓存？](https://hyxiao-blog-images.oss-cn-shenzhen.aliyuncs.com/posts/claude-code-context-architecture/02-cache-snowball.jpg)
 
 ### 2.1 先看真实协议：Messages API Wire Format 与 4 断点机制
 
@@ -182,7 +182,7 @@ API 用户如果日常节奏偏慢、频繁停顿超过 5 分钟，可以显式�
 4. **严禁在长会话中途“热切轻模型”省钱**
    - KV Cache 是严格**模型绑定**的。如果一个已经滚到 160K Token 的 Opus 会话，中途你觉得下一步很简单、手动切到便宜的 Haiku 跑一轮，Haiku 因为没有任何前置缓存，必须全价重算 160K 输入——**单轮账单反而可能比直接用命中缓存的 Opus 贵得多**。想用轻模型干脏活累活，必须通过 Subagent 新开干净窗口，而不是在主会话里原地换模型。
 
-![Prompt Cache 严格前缀顺序](/images/claude-code-context-architecture/03-prefix-hierarchy.jpg)
+![Prompt Cache 严格前缀顺序](https://hyxiao-blog-images.oss-cn-shenzhen.aliyuncs.com/posts/claude-code-context-architecture/03-prefix-hierarchy.jpg)
 
 ---
 
@@ -314,7 +314,7 @@ Anthropic 在 *Advanced Tool Use* 中推出的 **Tool Search + `defer_loading: t
 | **代码语义完整性** | 固定 500 Token 切片经常拦腰截断类定义与跨文件调用链 | `Glob` 摸清目录 → `Grep` 锁行号 → `Read`/`LSP` 读完整上下文 |
 | **空结果可信度** | 向量库**永远会硬凑出 Top-K 个最接近的碎片**，模型分不清“是不存在还是没召回” | `grep` 返回空就是**100% 确定的事实真相（Ground Truth）**，模型立刻切换排查方向 |
 
-![按需分层加载 + Agentic Search](/images/claude-code-context-architecture/04-progressive-agentic.jpg)
+![按需分层加载 + Agentic Search](https://hyxiao-blog-images.oss-cn-shenzhen.aliyuncs.com/posts/claude-code-context-architecture/04-progressive-agentic.jpg)
 
 ---
 
@@ -371,7 +371,7 @@ $$\text{autoCompactThreshold} = 200{,}000 - 20{,}000 - 13{,}000 = 167{,}000 \tex
 1. **三振出局熔断器（Circuit Breaker）**：内部追踪连续自动压实失败次数，一旦达到 **`MAX_CONSECUTIVE_AUTOCOMPACT_FAILURES = 3`**，立刻跳闸熔断，停止后续自动压实重试并交还用户控制权。
 2. **单轮急救守卫（`hasAttemptedReactiveCompact`）**：在 L4 溢窗急救路径上设置单轮布尔锁，确保同一轮 `prompt_too_long` 最多只尝试一次 Reactive Compact；如果急救后依然超窗（例如用户单条输入本身就超了上限），立刻优雅报错退出，绝不死循环。
 
-![五级渐进压缩与熔断护栏](/images/claude-code-context-architecture/05-five-tier-pipeline.jpg)
+![五级渐进压缩与熔断护栏](https://hyxiao-blog-images.oss-cn-shenzhen.aliyuncs.com/posts/claude-code-context-architecture/05-five-tier-pipeline.jpg)
 
 ---
 
@@ -471,7 +471,7 @@ Claude Code 的内部压实 Prompt 强制要求模型按 **9 个固定段落** �
    └── 6. 交付结果：实施代码修复、跑通验证测试并输出 Diff
 ```
 
-![压实重水合与 Subagent 隔离](/images/claude-code-context-architecture/06-rehydration-subagent.jpg)
+![压实重水合与 Subagent 隔离](https://hyxiao-blog-images.oss-cn-shenzhen.aliyuncs.com/posts/claude-code-context-architecture/06-rehydration-subagent.jpg)
 
 ---
 
