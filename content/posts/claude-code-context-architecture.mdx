@@ -1,0 +1,549 @@
+---
+title: 深度拆解 Claude Code 上下文架构：从 Prompt Caching 到五级压缩管线
+date: 2026-12-14 12:20:00
+tags:
+  - Claude Code
+  - Context Engineering
+  - AI Agent
+  - Anthropic
+categories: AI Engineering
+aiGenerated: true
+summary: 深入 Anthropic Messages API 协议层与工程实现，全面拆解 Claude Code 的上下文设计、Prompt Caching 断点机制、渐进披露与五级上下文压缩管线。
+---
+
+用 AI Coding Agent 写过长程复杂需求的人，大概率都遇到过这两个让人抓狂的瞬间：
+
+第一个瞬间是**“越聊越傻”**——明明前 10 轮模型精准定位了 Bug、写出了优雅的重构，可跑过 30 轮测试日志和文件读写之后，它突然开始无视你最早交代的架构约束，甚至把刚修好的代码又改回老样子；第二个瞬间是**“账单失控”**——只是重构了几个模块，顺手起身去泡了杯咖啡，回来再发一句指令，账单和响应延迟突然翻了好几倍。
+
+这两个现象背后，藏着同一个根源问题：**在长程多轮 Agent 循环里，决定系统上限的早已不是单条提示词写得多巧妙（Prompt Engineering），而是每一轮推理前，你到底往有限的上下文窗口里放了什么、缓存了什么、又在什么时候精准扔掉了什么（Context Engineering）。**
+
+作为目前业界公认工程化完成度最高的终端 Coding Agent，Anthropic 官方在 Claude Code 的设计中走了很多反直觉的路线：早期放弃自建向量 RAG 回归 `ripgrep`，把 Prompt Caching 命中率当成生产级 SEV 事故监控，用五级渐进降级管线而不是“到上限一刀切”来处理上下文压缩。
+
+这篇文章不泛泛而谈概念，我们直接深入协议层与工程细节，把 Claude Code 最核心的两根支柱——**上下文设计（Context Design）**与**上下文压缩（Context Compaction）**——彻底拆开揉碎。
+
+---
+
+## 1. 为什么 100 万窗口依然会“变傻”？注意力预算与脚手架半衰期
+
+### 1.1 直觉类比：工作台桌面 vs 仓库总容量
+
+很多开发者初次接触长上下文模型时，容易把 Context Window 理解成“内存条”或者“仓库容积”：既然模型标称支持 200K 甚至 1M Token，那把整个项目的文档、所有 MCP 工具定义、几十轮构建日志一股脑塞进去不就行了吗？
+
+更准确的直觉类比其实是**工程师的书桌桌面**。
+
+仓库可以放一万份图纸，但你书桌上的有效视线面积永远有限。如果你把三个月前的会议纪要、跑挂过五次的测试堆栈、十个根本用不上的 API 手册全摊在桌面上，哪怕桌面还没满，你找当前要改的那两行代码的效率也会断崖式下跌，还极易把旧图纸上的废弃接口当成最新规范。
+
+![为什么窗口没满也会变傻？](/images/claude-code-context-architecture/01-desk-context-rot.jpg)
+
+### 1.2 Context Rot 的底层机理：注意力预算的几何摊薄
+
+在 Transformer 架构里，这种“桌面太乱导致失智”的现象被称为 **Context Rot（上下文腐烂）**，它有非常坚实的数学根源：
+
+标准自注意力机制（Self-Attention）需要计算上下文中每一个 Token 与其他所有 Token 之间的两两关联，交互矩阵的规模呈平方级增长（`O(n²)`）。与此同时，经过 Softmax 归一化后，模型在单个注意力头上分配给所有 Token 的概率总和恒为 1。
+
+这意味着模型拥有的是一种稀缺的**注意力预算（Attention Budget）**：当上下文从 20K 膨胀到 100K 时，Token 之间的两两关系暴增 25 倍，高价值指令（比如根目录里的代码规范、用户 20 轮前定下的核心目标）被海量低信噪比的工具输出和历史试错噪声疯狂稀释。大量“大海捞针（Needle-in-a-Haystack）”测试已经证实：**远在触及硬性 Token 上限之前，模型的精准召回率与指令遵循能力就已经开始衰减。**
+
+Anthropic 在其官方工程博客中给出了 Context Engineering 最凝练的第一性原则：
+
+> "Good context engineering means finding the smallest possible set of high-signal tokens that maximize the likelihood of some desired outcome."
+>
+> （优秀的上下文工程，意味着找到能够最大化期望结果的、尽可能小的高信噪比 Token 集合。）
+>
+> —— [Anthropic Engineering, Effective Context Engineering for AI Agents](https://www.anthropic.com/engineering/effective-context-engineering-for-ai-agents)
+
+### 1.3 Unhobbling the Model：一切脚手架都有半衰期
+
+另一个深刻影响 Claude Code 上下文架构的哲学，来自 Claude Code 团队工程师 Thariq Shihipar 在 *Seeing like an Agent* 中的反思：**你为 Agent 写的每一条强约束脚手架，都有“半衰期（Half-Life）”**。
+
+早期 Claude Code 为了防止较弱模型在长任务里跑偏，内置过一个强硬的 `TodoWrite` 工具，每隔几轮就在上下文里塞入系统提醒，逼着模型严格照着初始清单打钩。团队后来调侃这种设计像“一个焦虑的老板一直站在员工背后盯着打卡表”——而且 `TodoWrite` 只是纯内存里的临时列表，会话一关就消失，派生出来的 Subagent 也完全看不见主进度。当底层模型进化到更强版本后，这套刚性清单反而成了阻碍模型根据新发现动态调整路线的手铐，最终演进为更松散、协作式的 **`Tasks` 机制**（`TaskCreate` / `TaskUpdate` / `TaskList` / `TaskGet`）：任务状态持久化落盘在本地 `~/.claude/tasks`，原生支持显式的任务依赖与阻塞关系（blockers），并且可通过 `CLAUDE_CODE_TASK_LIST_ID` 在多会话与多个 Subagent 之间共享同一张任务看板。
+
+> "As model capabilities evolve, tools that once helped can start to constrain — requiring constant reassessment."
+>
+> （随着模型能力的演进，那些曾经帮过忙的工具反而会开始束缚它——这要求我们持续重新审视脚手架设计。）
+>
+> —— Thariq Shihipar (Claude Code team, Anthropic), *Seeing like an Agent*
+
+理解了这两点，就能看懂 Claude Code 贯穿始终的设计美学：**尽量少做自作聪明的前置预处理（Less scaffolding），把最干净的原生环境、最稳定的缓存前缀和最克制的上下文交给模型。**
+
+---
+
+## 2. 上下文设计（一）：把 Prompt Caching 当成第一性架构约束
+
+在单轮对话里，Prompt Caching 只是锦上添花的省钱技巧；但在动辄 30–100 轮工具调用的 Coding Agent 循环中，**每一轮 API 请求都要把历史对话完整重传一遍**。如果没有接近 90%+ 的缓存命中率，一次重度重构的 Token 账单会轻松飙到 \$50–\$100，首包延迟（TTFT）也会慢到无法交互。
+
+正如 Thariq Shihipar 所说：
+
+> "It is often said in engineering that 'Cache Rules Everything Around Me', and the same rule holds for agents… we run alerts on our prompt cache hit rate and declare SEVs if they're too low."
+>
+> （工程界常说“缓存主宰一切”，这条铁律在 Agent 上同样成立……我们像监控服务可用性一样对 Prompt Cache 命中率设告警，一旦命中率跌得太低，就会直接定级为 SEV 生产事故。）
+>
+> —— [Thariq Shihipar (Anthropic), Lessons from Building Claude Code: Prompt Caching Is Everything](https://www.anthropic.com/engineering/claude-code-best-practices)
+
+![多轮 Agent 为什么离不开缓存？](/images/claude-code-context-architecture/02-cache-snowball.jpg)
+
+### 2.1 先看真实协议：Messages API Wire Format 与 4 断点机制
+
+市面上很多二手文章在画 Claude Code 上下文结构时，容易把概念层和协议层混为一谈，画成 `System Prompt → CLAUDE.md → MCP Tools → Messages`。这其实是个常见误区。
+
+在 Anthropic Messages API 的真实 Wire Format 里，根据 [Anthropic 官方 Prompt Caching 文档（Cache Hierarchy）](https://docs.anthropic.com/en/docs/build-with-claude/prompt-caching) 的明确规定，服务端严格按从上到下的顺序依次校验和构建缓存前缀：**`tools` → `system` → `messages`**，并不存在独立的 `project_context` 顶层字段。
+
+官方规定的级联失效规则非常直观——改动上层会让该层及以下所有缓存全部失效，而改动下层不会影响上层已命中的缓存：
+
+| 你改动了哪一层 | 缓存失效范围（官方文档定义） |
+| :--- | :--- |
+| **修改 `tools` 定义**（增删工具或改 Schema） | **全量失效**（`tools`、`system`、`messages` 全部重建） |
+| **修改 `system` 提示词** | **`system` 与 `messages` 失效**（`tools` 保持命中） |
+| **修改或追加 `messages` 对话历史** | **仅 `messages` 变动点之后失效**（`tools` 与 `system` 保持命中） |
+
+正因为 `tools` 永远压在整棵缓存树的最顶端，只要中途增删一个工具描述，后面整个 `system` 和几十万 Token 的 `messages` 缓存就会瞬间雪崩。
+
+同时，Prompt Caching 并不是黑盒自动猜哪里该缓存的，而是通过显式在内容块上打 **`cache_control: {"type": "ephemeral"}`** 断点（Breakpoint）来控制——**单次 API 请求最多允许设置 4 个断点**。Claude Code 精打细算地将这 4 个断点分配在：全局静态工具与系统边界、项目级静态上下文边界，以及 `messages` 尾部的滚动断点上，让历史缓存随着对话轮次不断向前滚雪球：
+
+```json
+{
+  "model": "claude-sonnet-4-5",
+  "max_tokens": 8192,
+  "tools": [
+    { "name": "Glob", "description": "...", "input_schema": { "...": "..." } },
+    { "name": "Grep", "description": "...", "input_schema": { "...": "..." } },
+    { "name": "EnterPlanMode", "description": "...", "input_schema": { "...": "..." } },
+    {
+      "name": "mcp__github__create_pr",
+      "description": "Create a GitHub Pull Request",
+      "input_schema": { "...": "..." },
+      "defer_loading": true,
+      "cache_control": { "type": "ephemeral" }
+    }
+  ],
+  "system": [
+    {
+      "type": "text",
+      "text": "You are Claude Code... [全局静态核心指令，跨会话可复用]",
+      "cache_control": { "type": "ephemeral" }
+    },
+    {
+      "type": "text",
+      "text": "<!-- SYSTEM_PROMPT_DYNAMIC_BOUNDARY -->\n[会话动态段: 环境路径/MCP状态/CLAUDE.md 摘要]"
+    }
+  ],
+  "messages": [
+    {
+      "role": "user",
+      "content": [
+        { "type": "text", "text": "<system-reminder>当前根目录 CLAUDE.md 内容...</system-reminder>" },
+        { "type": "text", "text": "帮我排查支付接口并发 409 冲突", "cache_control": { "type": "ephemeral" } }
+      ]
+    }
+  ]
+}
+```
+
+### 2.2 静动切分、TTL 经济学与保活真相：`SYSTEM_PROMPT_DYNAMIC_BOUNDARY` 与“270 秒悬崖”
+
+仔细看上面 `system` 数组里的两段拆分，里面藏着 Claude Code 极细的工程洁癖：
+
+1. **`SYSTEM_PROMPT_DYNAMIC_BOUNDARY` 哨兵边界**：System Prompt 里既有全人类通用的 CLI 行为规范（几乎永不变动），也有跟当前会话绑定的环境信息。如果混写成一整段字符串，每次新开窗口或目录微调，全局缓存就会失效。通过边界哨兵硬切分成“静态前段 + 动态后段”，并在静态前段尾部打上 `ephemeral` 断点，静态大头就能在跨会话之间高频复用。
+2. **两档原生 TTL（`5m` vs `1h`）与“270 秒悬崖”**：
+   - 标准 Ephemeral Cache 的默认存活时间（TTL）只有 **5 分钟（300 秒）**：缓存写入价格是常规输入的 **1.25×**，但命中读取只需 **0.1×**（暴省 90%），在 TTL 内再次命中会免费将倒计时重置（滑动窗口续期）。
+   - 真实研发场景里藏着一个著名的**“270 秒/5 分钟悬崖”**：当你跑完 150K Token 的上下文，停下来仔细 Review 6 分钟代码或起身倒杯咖啡，回来敲下一句“把第 42 行改一下”——此时 5 分钟 TTL 刚好过期，150K Token 的 KV Cache 全部作废，瞬间吃一记全价 1.25× 缓存重建重击。
+   - 为此，Anthropic 提供了 **1 小时扩展 TTL（`1h`）**，写入成本抬高到 **2×**，读取依然是 **0.1×**。Claude Code 对两档 TTL 的分配策略非常精细：
+
+| 使用场景 | 默认 TTL | 写入成本倍率 | 命中读取倍率 |
+| :--- | :---: | :---: | :---: |
+| **Pro / Max / Team 订阅主会话**（套餐额度内） | **`1h`（1 小时）** | 2×（套餐额度内消化） | 0.1× |
+| **订阅溢出按量付费 / Subagent / Fork / 压实调用** | **`5m`（5 分钟）** | 1.25× | 0.1× |
+| **API Key / Bedrock / Vertex 用户** | **`5m`（5 分钟）** | 1.25× | 0.1× |
+
+API 用户如果日常节奏偏慢、频繁停顿超过 5 分钟，可以显式覆盖为 1 小时 TTL——通过环境变量 `CLAUDE_CODE_PROMPT_CACHE_TTL=1h`（旧版为 `ENABLE_PROMPT_CACHING_1H=1`），或在 `~/.claude/settings.json` 中按主会话与子代理分别配置：
+
+```json
+{
+  "promptCacheTtl": "1h",
+  "subagentPromptCacheTtl": "5m"
+}
+```
+
+3. **官方不做后台心跳保活，且倒计时从“请求开始”算起**：
+   - 很多工程师会问：**如果一个长对话发完一条消息后隔了 1 小时再发，Claude Code 会不会在后台偷偷发心跳保活？** 答案是**不会**。Anthropic API 没有免费的缓存续期接口，刷新缓存必须发一次真实推理请求；如果用户离开电脑开会两小时，后台空转心跳只会白烧 Token。（社区里有第三方 Hook 插件如 `claude-code-cache-keepalive` 针对 5 分钟场景做自动 ping 续命，但并非官方内置机制。）
+   - 还有一个极易忽略的计时暗坑：**Anthropic 服务端测量 TTL 的起点是上一条请求的发起时刻（Request Start），而不是模型流式输出结束的时刻**。这意味着上一轮模型思考和写代码花掉的 1–2 分钟，已经扣在 TTL 里了。因此即便在 `1h` 档位下，隔 50 分钟回来能顺利命中并免费再续 1 小时；但若隔了整整 60 分钟再发，缓存大概率已经刚好过期，这一轮会触发全量重建（下一轮起重新回到 0.1× 命中）。
+   - **自查技巧**：在会话中输入 `/usage`，或运行 `claude -p "hello" --output-format json` 检查 `usage.cache_creation`（明确区分 `ephemeral_1h_input_tokens` 与 `ephemeral_5m_input_tokens`），即可确认当前生效的 TTL 与命中状态。
+
+### 2.3 死守前缀的四大反直觉工程铁律
+
+因为 Prompt Cache 是严格的**字节级前缀匹配**，只要前缀中改了哪怕 1 个标点符号，其后所有缓存全部雪崩。为了把缓存命中率锁死在高位，Claude Code 的很多功能设计初看反直觉，细想全是为缓存让路：
+
+1. **用 `<system-reminder>` 尾部注入，绝不回头改 System Prompt**
+   - 运行中总有实时变化（当前时间、外部编辑器改了某个文件、权限状态更新）。如果在 System Prompt 里写 `Current time: 21:05:12`，每一分钟缓存都会全量失效。Claude Code 的做法是让 System Prompt 绝对静止，所有动态提醒全部包在 `<system-reminder>` 标签里，**追加到最新一轮 `user` 消息或 `tool_result` 的尾部**。
+2. **Plan Mode 是工具调用，不是删减工具或换 Prompt**
+   - 要做一个“只读不写”的规划模式，最直观的写法是切换一套 Plan System Prompt 并把 `Edit`/`Bash` 从 `tools` 数组里拿掉——但这样一进一出 Plan Mode，缓存立刻碎两次！
+   - Claude Code 的解法堪称教科书级：把模式切换做成两个普通内置工具 **`EnterPlanMode` / `ExitPlanMode`**。全局 `tools` 数组和静态 `system` 一字不改，进入规划模式只是在 `messages` 尾部记录一次工具调用和状态约束。
+3. **MCP 工具扩展绝不中途增删 `tools` 数组**
+   - 动态往 `tools` 里塞新工具同样会击穿整棵缓存树，Claude Code 通过下节要详述的 `defer_loading: true` 机制，在不改顶层 `tools` 数组的前提下实现按需展开。
+4. **严禁在长会话中途“热切轻模型”省钱**
+   - KV Cache 是严格**模型绑定**的。如果一个已经滚到 160K Token 的 Opus 会话，中途你觉得下一步很简单、手动切到便宜的 Haiku 跑一轮，Haiku 因为没有任何前置缓存，必须全价重算 160K 输入——**单轮账单反而可能比直接用命中缓存的 Opus 贵得多**。想用轻模型干脏活累活，必须通过 Subagent 新开干净窗口，而不是在主会话里原地换模型。
+
+![Prompt Cache 严格前缀顺序](/images/claude-code-context-architecture/03-prefix-hierarchy.jpg)
+
+---
+
+## 3. 上下文设计（二）：渐进式记忆、延迟工具加载与 Agentic Search
+
+保住了缓存前缀之后，下一个核心问题是：**一个代码库动辄几十万行、团队规范几十页、外部 MCP 工具上百个，怎么在启动时只吃极少的“注意力税”，干活时又能精准拿到所需知识？**
+
+Claude Code 给出的统一答案是**渐进式披露（Progressive Disclosure）+ 即时检索（Just-in-Time Retrieval）**。
+
+### 3.1 四层记忆体系的发现优先级与生命周期
+
+每次启动新会话或执行 `/clear`，上下文窗口都是空白的。Claude Code 用一套分层文件系统管理跨会话持久化知识（顺带纠偏一个坊间常见传闻：Claude Code **根本不存在 `.clauderc` 文件**）：
+
+| 层级 | 文件路径 | 加载时机与机制 | 压实（Compaction）后是否存活 |
+| :--- | :--- | :--- | :--- |
+| **1. 企业托管策略** | `/Library/Application Support/ClaudeCode/CLAUDE.md`（macOS）或 `/etc/claude-code/CLAUDE.md`（Linux） | 启动强制加载，优先级最高 | 磁盘热重载，**稳定存活** |
+| **2. 层级化 `CLAUDE.md`** | 全局 `~/.claude/CLAUDE.md` → 项目 `./CLAUDE.md`（启动时沿当前目录向上遍历，支持 `@path/to/file` 递归引入）→ 本地 `./CLAUDE.local.md`（gitignore）→ 子目录嵌套 `CLAUDE.md` | 祖先目录启动常驻；**子目录 `CLAUDE.md` 仅在触达该子树时懒加载** | 根目录稳定重载；子目录懒加载规则可能需重新触发 |
+| **3. 路径作用域规则** | `.claude/rules/*.md`（通过 YAML `paths:` glob 匹配） | 无 `paths` 字段则启动加载；带 `paths` 时仅在 `Read/Edit/Write` 命中路径时动态注入 | 无 `paths` 重载；带 `paths` 规则压实后可能掉线 |
+| **4. Auto Memory 与 Skills** | `~/.claude/projects/<repo>/memory/MEMORY.md`（AI 自主记录）与 `SKILL.md` | `MEMORY.md` 启动仅载入前 **200 行或 25KB** 作目录索引；`SKILL.md` 启动仅暴露极短元数据，命中任务再展开正文与脚本 | `MEMORY.md` 索引重载；已展开的 Skill 需注意重挂载 |
+
+### 3.2 “双 Yes 裁剪法则”与软约束 vs 硬门禁边界
+
+因为根目录 `CLAUDE.md` 每一轮都会占用注意力预算，官方强烈建议将其控制在 **200 行以内**，并遵循**“双 Yes 裁剪法则”**：往里写任何一条内容前先问两个问题——① *Claude 自己读代码库能发现吗？* ② *它真的会主动去查吗？* 如果都是 Yes，直接删掉。只保留代码里看不出来的“部落知识”（精确构建/测试命令、历史遗留坑点、不可逾越的架构红线）。
+
+更重要的是认清**软约束与硬门禁的边界**：`CLAUDE.md` 和 `.claude/rules/*.md` 只是注入上下文的**软建议**，模型在长上下文高压下仍有小概率“走神”。凡是必须 100% 强制执行的规范（比如禁止直接删库、改完 TS 文件必须跑格式化），必须下沉到 `.claude/settings.json` 的 `permissions` 与 `hooks` 里变成代码级硬门禁：
+
+```markdown
+<!-- .claude/rules/api.md：仅在触达 src/api/ 时按需注入，避免污染全局上下文 -->
+---
+paths:
+  - "src/api/**/*.ts"
+  - "src/types/*.d.ts"
+---
+# API 开发规范
+- 所有对外接口必须使用 Zod 校验入参
+- 严禁直接返回裸 Error，统一封装为 `AppError`
+```
+
+```json
+// .claude/settings.json：需要 100% 拦截或自动化的规则用硬门禁 Hooks 实现
+{
+  "permissions": {
+    "deny": ["Bash(rm -rf *)", "Read(.env.production)"]
+  },
+  "hooks": {
+    "PostToolUse": [
+      {
+        "matcher": "Edit|Write",
+        "hooks": [
+          { "type": "command", "command": "npx prettier --write \"$CLAUDE_FILE_PATH\"" }
+        ]
+      }
+    ]
+  }
+}
+```
+
+### 3.3 Tool Search 与 `defer_loading` 的两阶段交互协议
+
+当开发者接了 GitHub、Linear、Sentry、Postgres、Slack 五六个 MCP Server，动辄 80–150 个工具的完整 JSON Schema 会直接吃掉 50K–100K 初始 Token——还没开始写代码，上下文先废掉一半。
+
+Anthropic 在 *Advanced Tool Use* 中推出的 **Tool Search + `defer_loading: true`** 优雅地同时解决了“初始 Token 爆炸”和“中途改工具列表破坏缓存”两个死结。整个协议分两阶段在服务端协作完成：
+
+1. **阶段 1（请求侧静态注册）**：在 `tools` 数组中注册内置搜索工具（如 `tool_search_tool_regex_20251119`），并把大批低频 MCP 工具标上 `"defer_loading": true`。API 服务端不会把这些延迟工具的完整 Schema 塞进初始模型注意力，同时客户端 `tools` 数组跨轮次保持绝对稳定。
+2. **阶段 2（按需搜索与 `tool_reference` 展开）**：模型需要查天气或提 PR 时，先发起 `server_tool_use` 搜索工具；服务端匹配后在响应流里返回 `tool_search_tool_result` 与 `tool_reference`，自动只把命中的那 1–2 个工具完整定义展开给模型调用，实测可砍掉约 **85%** 的初始工具定义 Token 税：
+
+```json
+// 阶段 1：请求体中的 tools 声明（defer_loading: true 保持前缀稳定且不占初始注意力）
+{
+  "tools": [
+    { "type": "tool_search_tool_regex_20251119", "name": "tool_search_tool_regex" },
+    {
+      "name": "mcp__github__create_pr",
+      "description": "Create a GitHub Pull Request",
+      "input_schema": { "type": "object", "properties": { "title": { "type": "string" } } },
+      "defer_loading": true
+    }
+  ]
+}
+```
+
+```json
+// 阶段 2：模型触发按需搜索 -> 返回 tool_reference -> 紧接着直接发起真实 tool_use
+{
+  "role": "assistant",
+  "content": [
+    {
+      "type": "server_tool_use",
+      "id": "srvtoolu_01ABC123",
+      "name": "tool_search_tool_regex",
+      "input": { "pattern": "github.*pr", "limit": 5 }
+    },
+    {
+      "type": "tool_search_tool_result",
+      "tool_use_id": "srvtoolu_01ABC123",
+      "content": {
+        "type": "tool_search_tool_search_result",
+        "tool_references": [
+          { "type": "tool_reference", "tool_name": "mcp__github__create_pr" }
+        ]
+      }
+    },
+    {
+      "type": "tool_use",
+      "id": "toolu_01XYZ789",
+      "name": "mcp__github__create_pr",
+      "input": { "title": "fix: prevent 409 race condition in payment handler" }
+    }
+  ]
+}
+```
+
+### 3.4 Search, Don't Index：Agentic Search 凭什么完胜传统向量 RAG？
+
+面对庞大代码库，业界最常见的直觉是“先切块（Chunking）→ 做 Embedding → 建向量库 → Top-K 召回”。但 Claude Code 创始人 Boris Cherny 透露，团队早期真试过这套方案，最后果断全部推翻：
+
+> "Early versions of Claude Code used RAG + a local vector db, but we found pretty quickly that agentic search generally works better. It is also simpler and doesn't have the same issues around security, privacy, staleness, and reliability."
+>
+> （早期版本的 Claude Code 曾使用 RAG 加本地向量数据库，但我们很快发现 Agentic Search 整体表现好得多。它架构更简单，而且彻底避开了安全、隐私、索引过时和可靠性等一堆麻烦。）
+>
+> —— [Boris Cherny (Creator of Claude Code, Anthropic)](https://www.anthropic.com/engineering/claude-code-best-practices)
+
+为什么看似“原始”的 **`Glob` + `Grep`（基于 `ripgrep`）+ `Read` / `LSP`** 迭代检索循环，能在写代码这件事上吊打向量检索？除了零索引延迟、不切碎函数调用链之外，还有一个极容易被忽视的杀手锏——**空结果的可信度（Trustworthy Empty Results）**：
+
+| 对比维度 | 传统向量 RAG（Chunking + Vector DB） | Claude Code 的 Agentic Search |
+| :--- | :--- | :--- |
+| **精确符号定位** | 擅长自然语言模糊语义，容易召回“名字相似但毫不相干”的干扰函数 | 正则/字面量精准命中函数名、路由、错误码、类型引用 |
+| **实时性** | 刚改代码、刚 `git checkout` 切分支，索引立刻过时 | 零索引维护，直接读取本地实时文件系统与 Git 工作区 |
+| **代码语义完整性** | 固定 500 Token 切片经常拦腰截断类定义与跨文件调用链 | `Glob` 摸清目录 → `Grep` 锁行号 → `Read`/`LSP` 读完整上下文 |
+| **空结果可信度** | 向量库**永远会硬凑出 Top-K 个最接近的碎片**，模型分不清“是不存在还是没召回” | `grep` 返回空就是**100% 确定的事实真相（Ground Truth）**，模型立刻切换排查方向 |
+
+![按需分层加载 + Agentic Search](/images/claude-code-context-architecture/04-progressive-agentic.jpg)
+
+---
+
+## 4. 上下文压缩（一）：五级渐进降级管线与可靠性工程
+
+把静态前缀、按需检索都做到极致后，只要任务足够复杂（比如跨十几个模块的重构、排查偶发死锁），上下文窗口终究还是会越滚越大。此时，**上下文压缩（Context Compaction）**就成了决定 Agent 能否长程续航的生死线。
+
+### 4.1 直觉引入：为什么绝不能等到快爆窗再“一刀切”？
+
+很多自研 Agent 的压缩逻辑非常粗暴：设一个阈值（比如 75% 或 90%），平时不管不顾，一旦超过就暂停对话、调用一次 LLM 把历史全量总结成一段话。
+
+这就像长途徒步时，你一路往背包里塞石头、空矿泉水瓶和用过的纸巾，直到背不动摔倒在地，才把整包东西倒出来重整——不仅一路上白白耗尽了体力（每一轮都在为垃圾日志付注意力税和 Token 费），而且一刀切的全量总结本质上是**有损压缩**，过早、过频地触发全量总结会迅速磨平关键细节。
+
+Claude Code 在真实工程实现中采用的是一套**成本从低到高、破坏性从小到大的五级渐进降级管线（5-Tier Progressive Degradation Pipeline）**——能不动大脑总结就先不动，能只清垃圾就不动骨架，实在顶不住才动用带缓存复用的全量压实，最后还有溢窗急救与熔断器兜底。
+
+### 4.2 五级渐进降级防线全景拆解
+
+1. **L0 — Tool Result Disk Offloading（超大工具输出落盘截断，>50,000 字符）**
+   - 第一道防线发生在“垃圾进门之前”。当某次 `Bash` 跑测试吐出 3 万行堆栈，或者 `Grep` 匹配到海量日志，单个工具输出超过约 **50,000 字符**时，Claude Code 压根不让它撑爆上下文，而是直接将完整原始输出**持久化落盘保存**，只在消息流里放一段轻量预览 + 落盘文件路径。如果模型真需要深挖，随时可以按行号分片 `Read` 回来看。
+2. **L1 — Snip（`HISTORY_SNIP`）与 Microcompact（零 LLM 调用的原子微清理）**
+   - 上下文膨胀的头号元凶往往不是人类和模型的对话，而是 15 轮之前早已读完、消化完的巨型 `tool_result`（大文件全文、旧搜索结果）。
+   - **Microcompact** 在每轮 API 调用前静默运行，**不花任何一次摘要模型调用**，直接精准定位历史深处陈旧的 `tool_use_id` 对应输出，将其原子级替换为极简占位符（保留调用发生过的结构化记录以及最近几轮活跃输出）。配合更早段的 `HISTORY_SNIP` 剪枝与边界标记，就能在不损伤模型当前推理脉络的前提下，默默腾出数万 Token 空间。
+3. **L2 — Session Memory Compact / Context Collapse（增量记忆折叠）**
+   - 在迫不得已做一次昂贵的全量重总结之前，如果会话已经在后台持续维护了增量会话记忆（Session Memory），或存在深度嵌套的多轮探索链路，系统可以优先用结构化增量记忆替换早期探索段落、折叠冗余中间步骤，用更低的延迟和信息损耗换取喘息空间。
+4. **L3 — Cache-Safe Auto-Compaction（缓存安全全量压实 / `/compact`）**
+   - 当上述轻量化手段都无法阻止窗口逼近安全红线（或用户主动敲下 `/compact [重点保留指令]`）时，系统触发全量语义总结。
+   - 这里藏着 Claude Code 最绝的一个省钱细节——**Cache-Safe Forking（缓存安全分叉）**：如果傻傻地另起一个空白请求，把 160K 历史拼成一条大 Prompt 交给摘要模型，这次请求会 100% 缓存未命中，瞬间烧掉一笔巨额全价输入费。Claude Code 的做法是**严格复用父会话字节级一致的前缀（`tools` + `system` + 完整历史 `messages`）**，只在末尾追加压实指令！因为前缀与主会话完全相同，摘要请求直接以 **0.1× 折扣命中父会话的 KV Cache**，成本立降 90%。
+5. **L4 — Reactive Compact（`prompt_too_long` 溢出兜底急救）**
+   - 本地 Token 估算总有误差，或者某一轮用户粘贴了超长日志导致直接撞穿上限、API 返回 400 `prompt_too_long` 错误。此时最后一道安全阀 **Reactive Compact** 拦截异常，跳过常规阈值判断，立刻执行紧急剪枝与响应式压实并重试请求，避免整个长程会话当场崩死。
+
+### 4.3 硬核工程参数、阈值公式与防失控熔断器
+
+真正写过生产级 Agent 压缩器的工程师都知道，魔鬼全在边界条件里。如果把触发阈值设在 98%，等真要调用模型生成摘要时，会发现剩下的 2% 空间连摘要 Prompt 自己都塞不进去，直接卡死！
+
+在 Claude Code 的压实模块（`autoCompact`）中，精确的触发水位必须扣除两块硬性预留空间：
+
+- **摘要生成输出预留**：`MAX_OUTPUT_TOKENS_FOR_SUMMARY = 20,000`（保证模型有足够输出空间写完详尽的结构化交接文档）；
+- **自动压实安全缓冲区**：`AUTOCOMPACT_BUFFER_TOKENS = 13,000`（给当前轮次工具响应、压实提示词与估算误差留出缓冲垫）。
+
+于是，真实触发阈值公式非常清晰：
+
+$$\text{effectiveContextWindow} = \text{contextWindow} - \text{MAX\_OUTPUT\_TOKENS\_FOR\_SUMMARY}$$
+
+$$\text{autoCompactThreshold} = \text{effectiveContextWindow} - \text{AUTOCOMPACT\_BUFFER\_TOKENS}$$
+
+拿一个经典的 **200,000 Token** 窗口算一笔实账：
+
+$$\text{autoCompactThreshold} = 200{,}000 - 20{,}000 - 13{,}000 = 167{,}000 \text{ Tokens} \quad (\approx 83.5\%)$$
+
+这就能解释为什么真实使用中远不到“95% 爆窗”系统就会提前平稳压实（而在 1M 超大窗口模型下，为了防止注意力过早腐烂，官方还会设置更积极的独立上限阈值如 400K 左右）。
+
+光有阈值还不够，生产环境最怕的是**“压缩死循环烧钱陷阱”**——比如压实刚完成，恢复进来的某个巨型文件瞬间又把窗口撑爆，导致系统反复触发压实、反复失败、API 账单原地起飞。为此 Claude Code 埋了两把硬核安全锁：
+
+1. **三振出局熔断器（Circuit Breaker）**：内部追踪连续自动压实失败次数，一旦达到 **`MAX_CONSECUTIVE_AUTOCOMPACT_FAILURES = 3`**，立刻跳闸熔断，停止后续自动压实重试并交还用户控制权。
+2. **单轮急救守卫（`hasAttemptedReactiveCompact`）**：在 L4 溢窗急救路径上设置单轮布尔锁，确保同一轮 `prompt_too_long` 最多只尝试一次 Reactive Compact；如果急救后依然超窗（例如用户单条输入本身就超了上限），立刻优雅报错退出，绝不死循环。
+
+![五级渐进压缩与熔断护栏](/images/claude-code-context-architecture/05-five-tier-pipeline.jpg)
+
+---
+
+## 5. 上下文压缩（二）：9 段式重建摘要、磁盘重水合与 Subagent 隔离
+
+很多人用完 `/compact` 后会惊讶：旧对话全没了，为什么 Claude Code 好像没有彻底失忆，还能直接接着改刚才那个文件的第 80 行？秘密藏在压实前后的两套精密机制里：**重建级摘要模板**与**压实后磁盘重水合**。
+
+### 5.1 压实后不失忆的秘密：9 段式重建级摘要模板
+
+如果只给模型一句“请把上面的对话总结一下”，模型往往会写出一篇空洞的散文——“我们讨论了支付模块重构，修了一些 Bug，接下来准备继续测试”。这种摘要拿来续跑代码等于彻底失忆。
+
+Claude Code 的内部压实 Prompt 强制要求模型按 **9 个固定段落** 输出“重建级工作状态快照”：
+
+1. **Primary Request and Intent**：用户的终极目标与显式意图（防止目标漂移）；
+2. **Key Technical Concepts**：涉及的核心架构、技术栈与关键约定；
+3. **Files and Code Sections**：触碰过的关键文件路径、行号范围与核心代码片段；
+4. **Errors and Fixes**：踩过的报错原文签名及最终修复手段（**最关键的一段**——防止失忆后把已经验证走不通的死路再踩一遍）；
+5. **Problem Solving**：已解决的问题与关键技术选型决策；
+6. **All User Messages**：尽可能原样保留用户的历史指令（防止用户口头补充的边界条件被“过度概括”掉）；
+7. **Pending Tasks**：尚未完成的任务清单；
+8. **Current Work**：触发压实那一刻正在动手改的精准落点；
+9. **Optional Next Step**：紧接着要执行的下一步动作（严格对齐最新状态，避免凭空发散）。
+
+### 5.2 Post-Compaction 磁盘重水合与 Hooks 扩展
+
+摘要生成完毕、旧消息历史被清空替换后，会话并不会直接“干巴巴”地继续，而是立即执行**磁盘重水合（Disk Re-hydration）**，把最关键的工作台物品直接从本地磁盘重新捞回桌面：
+
+- **重新读取项目根 `CLAUDE.md` 与无路径限制规则**：确保工程宪法始终有效且是磁盘最新版本；
+- **重新挂载 Auto Memory（`MEMORY.md`）与活跃 Plan / Tasks 状态**：保持规划连续性；
+- **自动恢复最近 5 个活跃文件**：系统按最近读写记录，从磁盘重新拉取**最多 5 个最近正在修改的核心文件**（配合单文件与总 Token 预算上限，避免重水合自己把新窗口撑爆），让模型一醒来就能看见热乎的真实源码；
+- **附加 Continuation Prompt**：引导模型直接沿用当前进度，而不是重新向用户寒暄提问。
+
+除此之外，Claude Code 还开放了 **`PreCompact` / `PostCompact`** 生命周期钩子。你可以利用它们在压实前归档关键状态，或在压实后强制把核心规范重新注入，彻底兜底“口头规则被压丢”的问题：
+
+```json
+// .claude/settings.json：利用 PreCompact / PostCompact 钩子护航长会话
+{
+  "hooks": {
+    "PreCompact": [
+      {
+        "hooks": [
+          { "type": "command", "command": "git status --short > .claude/last_compact_git_state.txt" }
+        ]
+      }
+    ],
+    "PostCompact": [
+      {
+        "hooks": [
+          { "type": "command", "command": "cat .claude/critical_invariants.md" }
+        ]
+      }
+    ]
+  }
+}
+```
+
+### 5.3 治本之道：用 Subagent 把噪音关在沙盒里
+
+如果说五级压缩是“事后减负”，那么 **Subagent（子智能体）隔离** 就是“源头控噪”。
+
+当主任务需要大范围探索代码库、跑一遍全量单测并啃完几千行构建日志时，与其把 50K 原始追踪记录倒进主会话、逼着主会话提前触发有损压缩，不如派发一个 Subagent（支持自动委派，也支持在 `.claude/agents/*.md` 定义专用子代理）：
+
+- **彻底隔离的全新上下文窗口**：Subagent 拥有独立窗口、专属 System Prompt 和裁剪过的工具权限，在沙盒里翻天覆地试错，主窗口一尘不染；
+- **高信噪比压缩回传**：干完活后只向主 Agent 返回 **1K–2K Token** 的根因分析、定位行号与修改建议；
+- **务必牢记的 Hand-Off 边界**：Subagent **完全不继承**主会话的聊天历史、Auto Memory 或主会话先前加载过的局部 Skill。因此派发任务时必须把所有约束和上下文显式写清，千万不要对子代理说“按我们刚才讨论的方案改”——对它而言，根本没有“刚才”。
+
+### 5.4 端到端串联：一次并发 Bug 排查的完整上下文生命周期
+
+把前面所有机制串在一起，看看一条真实指令在 Claude Code 内部是如何流转的：
+
+```text
+[用户指令] 排查支付接口并发偶发 409 冲突
+   │
+   ├── 1. 静态缓存前缀命中（Exact Prefix Match，最多 4 个 cache_control 断点）
+   │      ├── tools : 内置工具 + EnterPlanMode + defer_loading MCP 存根
+   │      ├── system: 全局静态前段 + SYSTEM_PROMPT_DYNAMIC_BOUNDARY
+   │      └── 项目记忆: 根 CLAUDE.md + MEMORY.md (<=200行) + Skill 元数据
+   │
+   ├── 2. 尾部追加动态消息
+   │      └── messages 尾部注入用户请求 + <system-reminder> 动态环境状态
+   │
+   ├── 3. Agentic Search & 渐进披露
+   │      ├── Glob → Grep(ripgrep) 精准定位 409 与支付模块
+   │      ├── 触达 src/payment/ → 动态注入 .claude/rules/payment.md 局部规范
+   │      └── Read / LSP 读取完整 payment_service.go
+   │
+   ├── 4. Subagent 隔离高噪音排查
+   │      ├── 派发独立新鲜窗口（显式传参，不继承主历史）跑并发压测与日志分析 (~40k tokens)
+   │      └── 仅回传 ~1.5k 高密度根因摘要到主会话
+   │
+   ├── 5. 五级渐进压缩与健康检查
+   │      ├── L0: 单次输出 >50k 字符 → 落盘截断，仅留预览与文件路径
+   │      ├── L1: 早期 tool_result 堆积 → Microcompact 原子清理旧 tool_use_id
+   │      ├── L3: 逼近 167k 阈值 → Cache-Safe Fork 9段式摘要 + 重载 CLAUDE.md & 最近 5 个文件
+   │      └── L4: 意外 400 prompt_too_long → Reactive Compact 急救（连续失败 3 次熔断）
+   │
+   └── 6. 交付结果：实施代码修复、跑通验证测试并输出 Diff
+```
+
+![压实重水合与 Subagent 隔离](/images/claude-code-context-architecture/06-rehydration-subagent.jpg)
+
+---
+
+## 6. 局限性、真实踩坑与服务端原生演进
+
+任何工程架构都不是银弹。把 Claude Code 这套上下文机制用深、或者自己照着复刻时，有四个生产环境绕不开的真实痛点：
+
+### 6.1 生产环境绕不开的四大踩坑
+
+1. **Microcompact 误杀有状态 MCP 输出**：L1 微清理默认把老旧的 `tool_result` 当作可随时重查的无状态文本清理掉，但某些 MCP 工具（如数据库游标、浏览器 Session Handle、分页 Token）返回的是有状态凭证。历史上 Claude Code 社区就踩过 Microcompact 静默清掉 MCP 状态导致后续工具连环报错的坑——自研时必须给有状态工具加上受保护白名单。
+2. **连续压实的“复印机失真效应”**：全量压实终究是有损的。如果一个巨型任务连续经历 3–4 轮 Auto-Compaction，就像把一张纸反复复印四遍，细节对比度会越来越糊：边界条件被磨平、早期为何否定方案 A 的理由被淡忘、模型开始“走回头路”。**最有效的解法永远是“小步提交 + `/clear` 重开”**，不要指望单会话跑一整个礼拜不清理。
+3. **压实后局部规则掉线**：根目录 `CLAUDE.md` 会可靠重水合，但之前靠路径触达加载进来的 `.claude/rules/*.md` 或子目录 `CLAUDE.md`，在压实清空历史后如果没有重新触发文件读写，可能出现“代码风格突然退化”的现象。
+4. **5 分钟 TTL 带来的成本抖动**：在默认 5 分钟 TTL 下，开发者节奏稍微一慢（看个文档、开个短会），大上下文会话就会频繁撞上缓存失效重建。监控团队里的 `cache_read_input_tokens / (cache_creation_input_tokens + input_tokens)` 比率，是控制 Agent 成本最直观的仪表盘。
+
+### 6.2 从客户端重编排到 Anthropic 服务端原生 API
+
+早期这套上下文编辑与压实逻辑几乎全靠客户端硬写代码维护。但随着长程 Agent 成为标配，Anthropic 已经开始把最通用的能力下沉为 **Messages API 服务端原生能力**：
+
+- **Context Editing（服务端手术刀清理，Beta Header：`context-management-2025-06-27`）**：
+  - `clear_tool_uses_20250919`：服务端在超过指定 Token 阈值后，自动清除陈旧的工具调用结果，支持保留最近 N 次调用和排除关键工具；
+  - `clear_thinking_20251015`：自动清理早期轮次的 Extended Thinking 思考块，只保留最近几轮推理连续性。
+- **Server-Side Compaction（服务端托管压实，如 `compact-2026-01-12`）**：当会话逼近上限时，由服务端原生完成摘要并下发 `compaction` 块，极大减轻轻客户端的状态机复杂度。
+
+下面是一个启用服务端自动清理工具结果与思考块的真实 API 配置示例：
+
+```json
+{
+  "model": "claude-sonnet-4-5",
+  "max_tokens": 8192,
+  "context_management": {
+    "edits": [
+      {
+        "type": "clear_thinking_20251015",
+        "keep": { "type": "thinking_turns", "value": 2 }
+      },
+      {
+        "type": "clear_tool_uses_20250919",
+        "trigger": { "type": "input_tokens", "value": 100000 },
+        "keep": { "type": "tool_uses", "value": 5 },
+        "clear_at_least": { "type": "tokens", "value": 20000 },
+        "exclude_tools": ["mcp__stateful_db__query"]
+      }
+    ]
+  },
+  "messages": [ "...完整客户端历史，无需本地魔改消息数组..." ]
+}
+```
+
+可以看到未来清晰的分工趋势：**通用的“清理旧输出、清思考块、标准语义压实”会越来越下沉为模型厂商的服务端原生原语；而与本地文件系统强绑定的“根 `CLAUDE.md` 重水合、最近 5 个活跃文件拉取、`PreCompact` Hooks 与 Subagent 沙盒编排”，依然是客户端 Harness 的核心护城河。**
+
+### 6.3 未来方向：当百万上下文遇上原生记忆引擎
+
+放眼未来一两年，Coding Agent 的上下文架构正在向三个方向收敛：
+1. **后台异步增量记忆（Session Memory）替代同步卡顿压实**：用户在主线程写代码时，旁路轻模型持续把关键决策提炼成结构化状态卡片，需要减负时零等待秒切，不再干等几十秒 `/compact`；
+2. **原生稀疏注意力与架构级抗 Context Rot**：从模型训练期缓解 `O(n²)` 注意力稀释，把有效工作记忆推向真正的 1M 满血可用；
+3. **跨会话的团队级共享上下文图谱**：从个人本地的 `MEMORY.md` 演进为团队共享、带版本控制与失效验证的活文档记忆层。
+
+---
+
+## 7. 总结：自研 Coding Agent 的上下文架构 Checklist
+
+回到开头的问题：Claude Code 为什么在复杂工程任务里显得既“聪明”又“抗造”？
+
+答案并不神秘——**它没有试图用复杂的向量库和厚重编排替模型做决定，而是老老实实地把“注意力预算”当成最昂贵的稀缺资源来经营**：用字节级锁死的前缀架构吃满 Prompt Caching 红利，用渐进式披露和 Agentic Search 把初始噪音压到最低，再用五级渐进压缩、磁盘重水合与 Subagent 沙盒，为模型守护一块永远整洁的高信噪比“书桌”。
+
+如果你正在搭建自己的 Coding Agent 或长程 AI 工作流，上线前不妨拿这份清单做一次 Code Review：
+
+- [ ] **前缀守恒**：API 请求是否严格遵循 `tools → system 静态段 → 动态段 → append-only messages`？有没有不小心把时间戳或随机 ID 塞进 System Prompt？
+- [ ] **缓存断点与 TTL**：是否合理布设了最多 4 个 `cache_control: {"type": "ephemeral"}` 断点，并对缓存命中率建立了监控告警？
+- [ ] **按需工具加载**：接入超过 20 个工具时，是否采用了 `defer_loading` + Tool Search，避免在会话中途增删 `tools` 数组？
+- [ ] **检索原语优先**：是否先把 `Glob` + `ripgrep` + 行号分页 `Read` 做到极致，而不是盲目先搭一套难维护的向量 RAG？
+- [ ] **分层规则与硬门禁**：常驻项目规约是否控制在 200 行以内？100% 不能违规的红线是否已下沉到 Hooks / Permissions 而非仅靠提示词祈祷？
+- [ ] **多级渐进减负**：是否实现了“超大结果落盘 → 原子清理旧 `tool_result` → 缓存安全全量压实 → 溢窗急救 + 3 次熔断”的完整防线？
+- [ ] **压实重水合**：全量压实后，是否自动从磁盘重载了核心项目规约与最近活跃文件，避免模型一醒来就失忆重读？
+- [ ] **沙盒隔离高噪任务**：大范围代码调研、跑海量测试日志是否已派发给独立上下文窗口的 Subagent，并显式交代清楚所有 Hand-Off 背景？
